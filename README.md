@@ -77,3 +77,39 @@ npm run dev
 - 各模块的校验和状态流转位于对应的服务文件中。
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+
+## 租约/死信 SQLite v2（带租约轮次）
+
+旧结构把整模块 JSON 塞进 `modules` 表；v2 把租约与死信拆成结构化表，代码在 `app/v2/`。
+
+### 表结构（`app/v2/schema.py`）
+
+| 表 | 作用 |
+| --- | --- |
+| `lease_v2` | 租约带 `lease_round` 轮次，业务唯一键 `(lease_no, lease_round)`，同编号撤回后重分配轮次 +1 |
+| `deadletter_v2` | 死信保留原编号（`deadletter_no` 唯一），用 `lease_no` 关联原租约编号，旧租约撤回后仍可凭原编号查回 |
+| `handoff_evidence` | 交接依据版本表；同一租约轮次至多一份 `status='active'`，旧版 `superseded`，读者只认 active |
+| `lease_events` | 事件台账，`request_id` 唯一幂等键，记录实际受理（`accepted=1`）或明确未受理（`accepted=0`） |
+| `lease_dispositions` | 租约处置清单，接管结果按 `(lease_no, lease_round)` 回写 |
+| `migration_batches` / `migration_items` | 迁移批次与逐条进度，中断重跑同批次跳过已完成条目 |
+
+### 关键保证
+
+- **原编号兼容**：旧租约/死信迁移后原编号一一对应，`GET /api/v2/deadletters/{原编号}` 可直接查回。
+- **中断幂等**：迁移逐条登记 `migration_items`，中断后重跑同一批次旧死信仍只有一条。
+- **撤回幂等**：`POST /api/v2/leases/{lease_no}/revoke` 携带 `request_id`；旧版响应迟到、相同请求再到新版时重放首次结果，不产生第二笔死信；租约不存在则返回 `accepted=false` 的明确未受理结论。
+- **接管回写**：`POST /api/v2/deadletters/{ref}/takeover` 必须凭同一版 active 交接依据，成功后死信置「已接管」并回写 `lease_dispositions`。
+- **切换对账**：`POST /api/v2/migration/reconcile` 补迁旧进程在切换窗口内迟到写入旧 `modules` 表的记录，且只补一次。
+
+### 主要接口（前缀 `/api/v2`）
+
+- `GET/POST /migration`、`POST /migration/reconcile`
+- `GET /leases`、`GET /leases/{lease_no}`、`POST /leases/{lease_no}/revoke`、`POST /leases/{lease_no}/rounds`
+- `GET /deadletters`、`GET /deadletters/{ref}`、`POST /deadletters/{ref}/takeover`
+- `GET /evidence/{lease_no}`、`GET /events`、`GET /events/{request_id}`、`GET /dispositions`
+
+### 历史库与验收
+
+- 构造含 3 条旧租约 + 1 条旧死信的 v1 历史库：`python scripts/build_history_db.py <db 路径>`
+- 用历史库启动：`WORKBENCH_DB=<db 路径> ./run.sh`，启动时自动迁移。
+- 验收测试：`pytest tests/test_v2_migration.py`（旧模块测试 `tests/test_business.py` 不受影响）。
